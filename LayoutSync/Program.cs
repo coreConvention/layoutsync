@@ -102,6 +102,11 @@ public class Program
             description: "Enable verbose logging")
         { IsRequired = false };
 
+        Option<bool> updateOnlyOption = new(
+            aliases: ["--update-only"],
+            description: "Update documents that already exist and never create one. A file with no stored document is skipped and logged as 'Skipped (update-only, no document): <path>' ('Would skip (update-only, no document): <path>' under --dry-run), and the summary counts them. A skip is not a failure. Cannot be combined with --clean (exit 1). See issue #77.")
+        { IsRequired = false };
+
         Option<bool> preserveIdsOption = new(
             aliases: ["--preserve-ids"],
             description: "Preserve IDs from local files when creating documents (uses @metadata.@id for identities). Applies at creation only: a document that already exists keeps its id, and a file whose @metadata.@id differs from it is reported as a pinned id mismatch (see --strict).")
@@ -151,6 +156,7 @@ public class Program
             cleanRecordsOption,
             verboseOption,
             preserveIdsOption,
+            updateOnlyOption,
             strictOption,
             allowRemoteSyncOption,
             allowCrossWorktreeSyncOption,
@@ -182,6 +188,7 @@ public class Program
                     CleanRecords = context.ParseResult.GetValueForOption(cleanRecordsOption),
                     Verbose = context.ParseResult.GetValueForOption(verboseOption),
                     PreserveIds = context.ParseResult.GetValueForOption(preserveIdsOption),
+                    UpdateOnly = context.ParseResult.GetValueForOption(updateOnlyOption),
                     Strict = context.ParseResult.GetValueForOption(strictOption),
                     AllowRemoteSync = context.ParseResult.GetValueForOption(allowRemoteSyncOption),
                     AllowCrossWorktreeSync = context.ParseResult.GetValueForOption(allowCrossWorktreeSyncOption),
@@ -244,6 +251,15 @@ public class Program
                 Log.Error("{CleanRecordsError}", cleanRecordsError);
                 return 1;
             }
+
+            if (UpdateOnlyMode.ValidateArgs(args) is { } updateOnlyError)
+            {
+                Log.Error("{UpdateOnlyError}", updateOnlyError);
+                return 1;
+            }
+
+            if (args.UpdateOnly)
+                Log.Information("Update-only mode - documents that are not stored yet will be skipped, never created");
 
             // Build host
             IHost host = Host.CreateDefaultBuilder()

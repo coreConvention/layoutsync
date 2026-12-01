@@ -69,6 +69,16 @@ Exit codes:
 | `4` | Refused because the current directory is inside a git worktree but the layouts path points outside that worktree. Pass `--allow-cross-worktree-sync` if you mean it. LayoutSync asks git whether the directory is in a linked worktree, so the worktree can live anywhere; when git is not installed or cannot answer, it recognizes only directories under `.claude/worktrees/<name>/`. |
 | `5` | `--sync-once` finished, but one or more documents failed to sync: a layout file could not be read or parsed, writing its document to RavenDB failed, or `--clean` could not delete an orphan (the orphan stays in the database, and the next `--clean` tries again). Returned with or without `--strict` (and under `--dry-run`, for unreadable files), and takes precedence over `2`. |
 
+### Updating without creating
+
+`--update-only` updates documents that are already stored and never creates one:
+
+```bash
+layoutsync --sync-once --preserve-ids --update-only
+```
+
+A file with no stored document is skipped, and its path is logged on a line of its own, `Skipped (update-only, no document): <path>` (`Would skip (update-only, no document): <path>` under `--dry-run`, never `Would CREATE`). The summary adds a line counting the skipped files, `Update-only: <n> file(s) skipped ...`, and leaves the `[check]` line as it is. A skip is not a failure, so it does not change the exit code. Everything else is unchanged: unchanged documents are not rewritten, changed ones are replaced in place, and validators, pinned id mismatches and `--strict` work as usual. The decision is made on the same lookup the write follows, so a document deleted after an earlier dry run is not created again. Cannot be combined with `--clean` (exit `1`).
+
 ### Resetting a layout's records
 
 `--clean` deletes orphans (stored documents with no local file) from the static collections only. It never deletes entities or identities, because those are user data. To reset a **test** database so that one layout's records match its tree exactly, add `--clean-records`:
