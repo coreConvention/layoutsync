@@ -362,6 +362,16 @@ public class DocumentSyncService(
             return SyncResult.Unchanged(doc, existingDocId);
         }
 
+        // --update-only never creates (issue #77). Decided here, on the same lookup the write would
+        // follow, so a document deleted after an earlier dry run is not created again. Checked
+        // before the dry-run branch so a dry run reports the skip, never "Would CREATE".
+        if (existingDocId == null && _cliArgs.UpdateOnly)
+        {
+            string reason = dryRun ? UpdateOnlyMode.WouldSkipReason : UpdateOnlyMode.SkippedReason;
+            _logger.LogInformation("{Reason}: {Path}", reason, doc.RelativePath);
+            return SyncResult.Skipped(doc, reason);
+        }
+
         if (dryRun)
         {
             string action = existingDocId == null ? "Would CREATE" : "Would UPDATE";
@@ -1055,6 +1065,18 @@ public class DocumentSyncService(
         if (dryRun)
         {
             _logger.LogInformation("Dry run: nothing was written. The totals above are what a real run would sync.");
+        }
+
+        // Reported on every --update-only run, zero included, so a caller can tell the mode ran.
+        // Its own line: the [check] line above is parsed anchored at both ends (issue #77).
+        if (_cliArgs.UpdateOnly)
+        {
+            int skipped = batch.Results.Count(UpdateOnlyMode.IsSkip);
+            _logger.LogInformation(
+                "Update-only: {Count} file(s) {Verb} because no document is stored for them; see the '{Reason}' lines above",
+                skipped,
+                dryRun ? "would be skipped" : "skipped",
+                dryRun ? UpdateOnlyMode.WouldSkipReason : UpdateOnlyMode.SkippedReason);
         }
 
         if (batch.FailedCount > 0)

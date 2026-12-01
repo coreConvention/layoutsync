@@ -28,6 +28,13 @@ public class CommandLineArgs
     public bool CleanRecords { get; init; }
     public bool Verbose { get; init; }
     public bool PreserveIds { get; init; }
+
+    /// <summary>
+    /// <c>--update-only</c>: update documents that already exist and never create one; a file with
+    /// no stored document is skipped (issue #77). Refused with <c>--clean</c>, as
+    /// <c>UpdateOnlyMode.ValidateArgs</c> says.
+    /// </summary>
+    public bool UpdateOnly { get; init; }
     public bool Strict { get; init; }
     public bool AllowRemoteSync { get; init; }
     public bool AllowCrossWorktreeSync { get; init; }
