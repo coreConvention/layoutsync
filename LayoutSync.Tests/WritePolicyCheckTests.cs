@@ -438,12 +438,17 @@ public sealed class WritePolicyCheckTests : IDisposable
     [InlineData(HttpStatusCode.ServiceUnavailable)]
     public async Task BusyApi_IsStillAskedAboutTheNextFile_WithoutWaitingAgain(HttpStatusCode status)
     {
-        _api.Answer = body => body.Contains("broken")
-            ? FakeApi.Json(HttpStatusCode.UnprocessableEntity, Refused)
-            : FakeApi.Json(status, "");
-        WritePolicy("a-first");
-        WritePolicy("b-second");
-        WritePolicy("c-broken");
+        // Busy for the first two files asked about, whichever those are: discovery order differs by platform.
+        List<string> asked = [];
+        _api.Answer = body =>
+        {
+            if (!asked.Contains(body))
+                asked.Add(body);
+            return asked.Count <= 2 ? FakeApi.Json(status, "") : FakeApi.Json(HttpStatusCode.UnprocessableEntity, Refused);
+        };
+        WritePolicy("one");
+        WritePolicy("two");
+        WritePolicy("three");
 
         DocumentSyncService sync = CreateSync();
         SyncBatchResult batch = await sync.SyncAllAsync(_layoutsPath);
@@ -452,7 +457,7 @@ public sealed class WritePolicyCheckTests : IDisposable
         Assert.Equal(2, _waits.Count);
         Assert.Equal(2, sync.UncheckedWritePolicyCount);
         Assert.Equal(1, batch.FailedCount);
-        Assert.Equal(["a-first", "b-second"], StoredPolicies());
+        Assert.Equal(2, StoredPolicies().Count());
     }
 
     /// <summary>A gateway takes up to minutes to give up, so asking it about every file would stall the run.</summary>
