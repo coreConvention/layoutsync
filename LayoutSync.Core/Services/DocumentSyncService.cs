@@ -512,7 +512,7 @@ public class DocumentSyncService(
             string named = string.Join(", ", files.Take(SyncFailureGate.MaxNamedFailures));
             string more = files.Length > SyncFailureGate.MaxNamedFailures ? $" and {files.Length - SyncFailureGate.MaxNamedFailures} more" : "";
             _logger.LogWarning(
-                "{Count} write-policy file(s) were NOT checked: {Reason}. This does not hold them back, so a mistake in one goes unreported. --strict fails the run (exit code 2). Files: {Files}",
+                "{Count} write-policy file(s) were NOT checked: {Reason}. This does not hold them back, so a mistake in one goes unreported. --strict fails a run that ends with unchecked files (exit code 2). Files: {Files}",
                 files.Length, group.Key, named + more);
         }
     }

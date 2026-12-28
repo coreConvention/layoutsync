@@ -82,10 +82,10 @@ layoutsync --sync-once --preserve-ids --dry-run --api-url https://api.example.co
 | The API says | What happens |
 |---|---|
 | Valid | The file is synced. The summary adds `Write policies: <n> checked by <address> and accepted`. |
-| Refused | The file is not synced (a stored document keeps its content), an error names the file and gives the API's messages, and the run exits `5`. This applies to a file whose document is already stored unchanged, too. While any file is refused, `--clean` deletes no stored write policy. |
+| Refused | The file is not synced (a stored document keeps its content), an error names the file and gives the API's messages, and a `--sync-once` run exits `5`. This applies to a file whose document is already stored unchanged, too. While any file is refused, `--clean` deletes no stored write policy. |
 | No verdict | The file is not held back, and a warning says `<n> write-policy file(s) were NOT checked`, why, and which. The exit code does not change, unless `--strict` is set: then it is `2`. |
 
-"No verdict" is anything that is not the check's own answer: no known address, an API that cannot be reached or does not have the call yet, a sign-in page, a server error. A busy or restarting API (`429`, `502`, `503`, `504`, a dropped connection) is asked up to three times, waiting as long as its `Retry-After` says (at most 70 seconds). An API that stays busy (`429`, `502`, `503`) is then asked once about each remaining file, without waiting. Once an API turns out to be unavailable, the rest of that run is reported as not checked without asking again.
+"No verdict" is anything that is not the check's own answer: no known address, an API that cannot be reached or does not have the call yet, a sign-in page, a server error. A busy or restarting API (`429`, `502`, `503`, `504`, a dropped connection) is asked up to three times, waiting as long as its `Retry-After` says (at most 70 seconds). An API that stays busy (`429`, `502`, `503`) is then asked once about each remaining file of that run, without waiting. Once an API turns out to be unavailable, the rest of that run is reported as not checked without asking again.
 
 ### Updating without creating
 

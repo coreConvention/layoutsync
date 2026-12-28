@@ -61,8 +61,11 @@ public sealed record WritePolicyCheckTarget(Uri? Endpoint, string? BaseUrl)
         if (!string.IsNullOrEmpty(cliApiUrl))
             return cliApiUrl;
 
+        // Uri equality ignores case in the host only: a proxy can serve different servers by path.
         bool sameDatabase =
-            string.Equals(configured.Url.TrimEnd('/'), target.Url.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)
+            Uri.TryCreate(configured.Url.TrimEnd('/'), UriKind.Absolute, out Uri? configuredUrl)
+            && Uri.TryCreate(target.Url.TrimEnd('/'), UriKind.Absolute, out Uri? targetUrl)
+            && configuredUrl == targetUrl
             && string.Equals(configured.Database, target.Database, StringComparison.OrdinalIgnoreCase);
         return sameDatabase ? configuredApiUrl : null;
     }
@@ -177,9 +180,17 @@ public sealed class WritePolicyChecker(
                 using HttpResponseMessage response = await http.PostAsync(Target.Endpoint, body, ct);
                 if (!IsTransient(response.StatusCode))
                 {
-                    _busy = false;
                     // Not ReadAsStringAsync: it throws on a charset it does not know, and JSON is UTF-8.
-                    return Read(response.StatusCode, Encoding.UTF8.GetString(await response.Content.ReadAsByteArrayAsync(ct)));
+                    string answer = Encoding.UTF8.GetString(await response.Content.ReadAsByteArrayAsync(ct)).TrimStart('\uFEFF');
+                    try
+                    {
+                        return Read(response.StatusCode, answer);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // Half a surrogate pair parses, and throws when the text is read. Only the status is usable.
+                        return Read(response.StatusCode, "");
+                    }
                 }
 
                 // A gateway that timed out took its time doing so, so it counts as unavailable instead.
@@ -223,6 +234,9 @@ public sealed class WritePolicyChecker(
         JsonObject? errors = answer?["errors"] as JsonObject;
         string? title = Text(answer?["title"]);
         string? detail = Text(answer?["detail"]);
+        // The API's problem JSON repeats the status. A gateway's own error body usually does not.
+        bool repeatsStatus = answer?["status"] is JsonValue code
+            && code.TryGetValue(out int number) && number == (int)status;
 
         switch (status)
         {
@@ -233,11 +247,13 @@ public sealed class WritePolicyChecker(
                     : Unavailable($"what {Target.BaseUrl} returned is not a write-policy check answer; check the address");
 
             // The validator refused the policy: one message list per field.
-            case HttpStatusCode.UnprocessableEntity when errors is { Count: > 0 }:
-                return Refused(string.Join("; ", errors.Select(error => $"{error.Key}: {Messages(error.Value)}")));
+            case HttpStatusCode.UnprocessableEntity when errors is not null:
+                return Refused(errors.Count == 0
+                    ? "no reason given"
+                    : string.Join("; ", errors.Select(error => $"{error.Key}: {Messages(error.Value)}")));
 
             // The API could not read the document as a policy at all, so there is no field to name.
-            case HttpStatusCode.BadRequest when title is not null || detail is not null:
+            case HttpStatusCode.BadRequest when repeatsStatus && (title ?? detail) is not null:
                 return Refused(string.Join(": ", new[] { title, detail }.OfType<string>()));
 
             // About this one document, so the next file may still get a verdict.

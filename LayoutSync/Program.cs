@@ -47,7 +47,7 @@ public class Program
 
         Option<string> apiUrlOption = new(
             aliases: ["--api-url"],
-            description: "Address of the API that serves the target database, for example https://api.example.com. Every write-policy file is sent to it to be checked before it is synced (--dry-run too); the check stores nothing. A file the API refuses is not synced, and the run exits with code 5. Default: http://localhost:7071 when the target is the default local database, otherwise none. When the API gives no verdict the files are synced and reported as not checked, which --strict turns into exit code 2.")
+            description: "Address of the API that serves the target database, for example https://api.example.com. Every write-policy file is sent to it to be checked before it is synced (--dry-run too); the check stores nothing. A file the API refuses is not synced, and a --sync-once run exits with code 5. Default: http://localhost:7071 when the target is coreConvention on localhost:8080, otherwise none. A file the API gives no verdict on is not held back; it is reported as not checked, which --strict turns into exit code 2.")
         { IsRequired = false };
 
         Option<string> layoutOption = new(

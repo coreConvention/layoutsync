@@ -101,6 +101,7 @@ public sealed class WritePolicyCheckTests : IDisposable
         Assert.Equal(HttpMethod.Post, method);
         Assert.Equal("https://api.example.test/api/write-policy-check", uri.ToString());
         JsonNode sent = JsonNode.Parse(body)!;
+        Assert.Equal("owner-edits", sent["identifier"]!.GetValue<string>());
         // The file names no layout. The sync stores it with its folder's, so that is what is checked.
         Assert.Equal(Layout, sent["layoutId"]!.GetValue<string>());
         JsonObject stored = Assert.Single(_store.DocumentsIn("WritePolicies")).Value;
@@ -209,7 +210,7 @@ public sealed class WritePolicyCheckTests : IDisposable
     [Theory]
     [InlineData("""{"title":"Malformed JSON","status":400,"detail":"The body is malformed."}""", "Malformed JSON: The body is malformed.")]
     [InlineData("""{"status":400,"detail":"The body is malformed."}""", "The body is malformed.")]
-    [InlineData("""{"title":"Malformed JSON"}""", "Malformed JSON")]
+    [InlineData("""{"title":"Malformed JSON","status":400}""", "Malformed JSON")]
     public async Task FileTheApiCannotRead_IsRefused_WithTheApiMessage(string answer, string expected)
     {
         _api.Answer = _ => FakeApi.Json(HttpStatusCode.BadRequest, answer);
@@ -220,6 +221,22 @@ public sealed class WritePolicyCheckTests : IDisposable
         Assert.Equal(1, batch.FailedCount);
         Assert.Empty(StoredPolicies());
         Assert.EndsWith($": {expected}", Assert.Single(_log.At(LogLevel.Error)));
+    }
+
+    /// <summary>Whatever else is odd about it, a 422 with an errors object is the API's refusal.</summary>
+    [Theory]
+    [InlineData("\uFEFF{\"errors\":{\"entityType\":[\"Unknown.\"]}}", "entityType: Unknown.")]
+    [InlineData("""{"errors":{}}""", "no reason given")]
+    public async Task OddlyWrittenRefusal_IsStillARefusal(string answer, string expected)
+    {
+        _api.Answer = _ => FakeApi.Json(HttpStatusCode.UnprocessableEntity, answer);
+        WritePolicy("broken");
+
+        SyncBatchResult batch = await CreateSync().SyncAllAsync(_layoutsPath);
+
+        Assert.Equal(1, batch.FailedCount);
+        Assert.Empty(StoredPolicies());
+        Assert.EndsWith(expected, Assert.Single(_log.At(LogLevel.Error)));
     }
 
     [Fact]
@@ -260,6 +277,8 @@ public sealed class WritePolicyCheckTests : IDisposable
         { "a key given twice", HttpStatusCode.OK, """{"valid":false,"valid":true}""", "not a write-policy check answer" },
         { "redirect", HttpStatusCode.Redirect, "", "302" },
         { "bare 400", HttpStatusCode.BadRequest, "Bad Request", "400" },
+        { "a gateway's 400", HttpStatusCode.BadRequest, """{"error":"invalid_request","detail":"Missing key"}""", "400" },
+        { "text that cannot be decoded", HttpStatusCode.NotFound, """{"detail":"\uD800"}""", "does not have the check" },
         { "bare 422", HttpStatusCode.UnprocessableEntity, "{}", "422" },
         { "too large", HttpStatusCode.RequestEntityTooLarge, "", "413" },
         { "server error", HttpStatusCode.InternalServerError, "", "500" },
@@ -438,13 +457,13 @@ public sealed class WritePolicyCheckTests : IDisposable
     [InlineData(HttpStatusCode.ServiceUnavailable)]
     public async Task BusyApi_IsStillAskedAboutTheNextFile_WithoutWaitingAgain(HttpStatusCode status)
     {
-        // Busy for the first two files asked about, whichever those are: discovery order differs by platform.
+        // The second file asked about gets a verdict, whichever it is: discovery order differs by platform.
         List<string> asked = [];
         _api.Answer = body =>
         {
             if (!asked.Contains(body))
                 asked.Add(body);
-            return asked.Count <= 2 ? FakeApi.Json(status, "") : FakeApi.Json(HttpStatusCode.UnprocessableEntity, Refused);
+            return asked.Count != 2 ? FakeApi.Json(status, "") : FakeApi.Json(HttpStatusCode.UnprocessableEntity, Refused);
         };
         WritePolicy("one");
         WritePolicy("two");
@@ -473,6 +492,7 @@ public sealed class WritePolicyCheckTests : IDisposable
 
         Assert.Equal(3, _api.Requests.Count);
         Assert.Equal(2, sync.UncheckedWritePolicyCount);
+        Assert.Equal(["one", "two"], StoredPolicies());
     }
 
     // ── --strict ───────────────────────────────────────────────────────────────
@@ -520,6 +540,7 @@ public sealed class WritePolicyCheckTests : IDisposable
     [InlineData(null, "https://db-a.example.test/", "TENANT-A", "https://api-a.example.test")]
     [InlineData(null, "https://db-b.example.test", null, null)]
     [InlineData(null, null, "tenant-b", null)]
+    [InlineData(null, "https://DB-A.example.test", null, "https://api-a.example.test")]
     [InlineData("https://api-b.example.test", "https://db-b.example.test", null, "https://api-b.example.test")]
     public void ConfiguredApi_IsUsedOnlyForTheConfiguredDatabase(
         string? cliApiUrl, string? cliRavenUrl, string? cliDatabase, string? expected)
@@ -533,6 +554,15 @@ public sealed class WritePolicyCheckTests : IDisposable
 
         Assert.Equal(expected, WritePolicyCheckTarget.ChooseApiUrl(cliApiUrl, "https://api-a.example.test", configured, target));
     }
+
+    /// <summary>A proxy can serve different database servers under paths that differ only in case.</summary>
+    [Fact]
+    public void ConfiguredApi_IsNotUsedForAnotherPathOnTheSameHost() =>
+        Assert.Null(WritePolicyCheckTarget.ChooseApiUrl(
+            null,
+            "https://api-a.example.test",
+            configured: new RavenDbOptions { Url = "https://db.example.test/Blue" },
+            target: new RavenDbOptions { Url = "https://db.example.test/blue" }));
 
     /// <summary>The real client over a real connection: it keeps no cookie and follows no redirect.</summary>
     [Fact]

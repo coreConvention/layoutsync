@@ -20,7 +20,7 @@ public sealed class WatcherWritePolicyTests : IDisposable
 {
     private const string Layout = "tenant-a";
     private const string DocumentId = "Vq3xT8mKp2LrN9wZ5yHcB12";
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(8);
 
     private readonly string _root;
     private readonly string _layoutsPath;
@@ -47,18 +47,22 @@ public sealed class WatcherWritePolicyTests : IDisposable
 
     private string PathOf(string name) => Path.Combine(_policies, name + ".json");
 
-    private static string Policy(string identifier, string entityType) => new JsonObject
+    private static string Policy(string identifier, string entityType, bool pinned = true)
     {
-        ["identifier"] = identifier,
-        ["entityType"] = entityType,
-        ["@metadata"] = new JsonObject { ["@id"] = DocumentId },
-    }.ToJsonString();
+        JsonObject policy = new() { ["identifier"] = identifier, ["entityType"] = entityType };
+        if (pinned)
+            policy["@metadata"] = new JsonObject { ["@id"] = DocumentId };
+        return policy.ToJsonString();
+    }
 
     /// <summary>
     /// Syncs one good policy, starts watching, makes <paramref name="change"/>, and waits until every
     /// line in <paramref name="awaited"/> was logged.
     /// </summary>
-    private async Task WatchAsync(Action change, params string[] awaited)
+    private Task WatchAsync(Action change, params string[] awaited) => WatchAsync([(change, awaited)]);
+
+    /// <summary>The same for several changes, each made once the lines of the one before it were logged.</summary>
+    private async Task WatchAsync(params (Action Change, string[] Awaited)[] steps)
     {
         LocalFileService files = new(NullLogger<LocalFileService>.Instance);
         CommandLineArgs args = new() { PreserveIds = true };
@@ -66,7 +70,8 @@ public sealed class WatcherWritePolicyTests : IDisposable
             _log.For<DocumentSyncService>(), files, _store,
             new RelativeDateResolver(NullLogger<RelativeDateResolver>.Instance), [], new SyncOptions(), args,
             new WritePolicyChecker(new HttpClient(_api), WritePolicyCheckTarget.Resolve("http://localhost:7071", new RavenDbOptions())));
-        FileWatcherService watcher = new(_log.For<FileWatcherService>(), sync, files, new SyncOptions(), args);
+        // Longer than the default, so a delete and the write after it always fall in one batch.
+        FileWatcherService watcher = new(_log.For<FileWatcherService>(), sync, files, new SyncOptions { DebounceMs = 400 }, args);
 
         File.WriteAllText(PathOf("one"), Policy("owner-edits", "trail-report"));
         SyncBatchResult initial = await sync.SyncAllAsync(_layoutsPath);
@@ -76,12 +81,16 @@ public sealed class WatcherWritePolicyTests : IDisposable
         Task watching = watcher.WatchAsync(_layoutsPath, initialSyncResult: initial, ct: cts.Token);
         try
         {
-            change();
-            DateTime deadline = DateTime.UtcNow + Timeout;
-            while (!awaited.All(line => _log.Snapshot().Any(logged => logged.StartsWith(line))))
+            foreach ((Action change, string[] awaited) in steps)
             {
-                Assert.True(DateTime.UtcNow < deadline, "Log:" + Environment.NewLine + string.Join(Environment.NewLine, _log.Snapshot()));
-                await Task.Delay(25);
+                int before = _log.Snapshot().Count;
+                change();
+                DateTime deadline = DateTime.UtcNow + Timeout;
+                while (!awaited.All(line => _log.Snapshot().Skip(before).Any(logged => logged.StartsWith(line))))
+                {
+                    Assert.True(DateTime.UtcNow < deadline, "Log:" + Environment.NewLine + string.Join(Environment.NewLine, _log.Snapshot()));
+                    await Task.Delay(25);
+                }
             }
         }
         finally
@@ -98,12 +107,12 @@ public sealed class WatcherWritePolicyTests : IDisposable
     }
 
     [Theory]
-    [InlineData("owner-edits")]
+    [InlineData("owner-edits", false)]
     // The identifier changed as well, but the file still pins the stored document's id.
-    [InlineData("owner-changes")]
-    public async Task RenamedAndRefused_KeepsTheStoredPolicy(string newIdentifier)
+    [InlineData("owner-changes", true)]
+    public async Task RenamedAndRefused_KeepsTheStoredPolicy(string newIdentifier, bool pinned)
     {
-        File.WriteAllText(Path.Combine(_root, "new.json"), Policy(newIdentifier, "broken"));
+        File.WriteAllText(Path.Combine(_root, "new.json"), Policy(newIdentifier, "broken", pinned));
 
         await WatchAsync(
             () =>
@@ -128,6 +137,78 @@ public sealed class WatcherWritePolicyTests : IDisposable
             "Kept in DB: ", "-> Sync failed: ");
 
         AssertStoredPolicyIsUntouched();
+    }
+
+    /// <summary>The watcher syncs files in subfolders, so a policy moved into one is still declared.</summary>
+    [Fact]
+    public async Task MovedIntoASubfolder_KeepsTheStoredPolicy()
+    {
+        Directory.CreateDirectory(Path.Combine(_policies, "sub"));
+
+        await WatchAsync(() => File.Move(PathOf("one"), Path.Combine(_policies, "sub", "one.json")), "Kept in DB: ", "-> Unchanged ");
+
+        AssertStoredPolicyIsUntouched();
+    }
+
+    [Fact]
+    public async Task KeptThenDeleted_AtTheSamePath_DeletesTheStoredPolicy()
+    {
+        await WatchAsync(
+            (() =>
+            {
+                File.Delete(PathOf("one"));
+                File.WriteAllText(PathOf("one"), Policy("owner-edits", "broken"));
+            }, ["Kept in DB: ", "-> Sync failed: "]),
+            (() => File.Delete(PathOf("one")), ["Deletion batch: "]));
+
+        Assert.Empty(_store.DocumentsIn("WritePolicies"));
+    }
+
+    [Fact]
+    public async Task KeptThenDeleted_AfterARefusedRename_DeletesTheStoredPolicy()
+    {
+        File.WriteAllText(Path.Combine(_root, "new.json"), Policy("owner-edits", "broken"));
+
+        await WatchAsync(
+            (() =>
+            {
+                File.Move(PathOf("one"), PathOf("renamed"));
+                File.Copy(Path.Combine(_root, "new.json"), PathOf("renamed"), overwrite: true);
+            }, ["Kept in DB: ", "-> Sync failed: "]),
+            (() => File.Delete(PathOf("renamed")), ["Deletion batch: "]));
+
+        Assert.Empty(_store.DocumentsIn("WritePolicies"));
+    }
+
+    /// <summary>While another policy file is unreadable it may be the deleted one, renamed. Once it is fixed, that is known.</summary>
+    [Fact]
+    public async Task DeletedWhileAnotherFileIsUnreadable_IsDeletedOnceThatFileIsFixed()
+    {
+        await WatchAsync(
+            (() =>
+            {
+                File.WriteAllText(PathOf("other"), "{ ");
+                File.Delete(PathOf("one"));
+            }, ["Kept in DB: ", "-> Sync failed: "]),
+            (() => File.WriteAllText(PathOf("other"), Policy("other", "trail-report", pinned: false)), ["-> Created ", "Deletion batch: "]));
+
+        JsonObject left = Assert.Single(_store.DocumentsIn("WritePolicies")).Value;
+        Assert.Equal("other", left["identifier"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task DeletedRecreatedAndDeletedAgainAtOnce_DeletesTheStoredPolicy()
+    {
+        await WatchAsync(
+            () =>
+            {
+                File.Delete(PathOf("one"));
+                File.WriteAllText(PathOf("one"), Policy("owner-edits", "trail-report"));
+                File.Delete(PathOf("one"));
+            },
+            "Deleting from DB: ", "-> ");
+
+        Assert.Empty(_store.DocumentsIn("WritePolicies"));
     }
 
     /// <summary>
