@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json.Nodes;
 using LayoutSync.Configuration;
@@ -100,9 +101,10 @@ public sealed class WritePolicyCheckTests : IDisposable
         Assert.Equal(HttpMethod.Post, method);
         Assert.Equal("https://api.example.test/api/write-policy-check", uri.ToString());
         JsonNode sent = JsonNode.Parse(body)!;
-        Assert.Equal("owner-edits", sent["identifier"]!.GetValue<string>());
         // The file names no layout. The sync stores it with its folder's, so that is what is checked.
         Assert.Equal(Layout, sent["layoutId"]!.GetValue<string>());
+        JsonObject stored = Assert.Single(_store.DocumentsIn("WritePolicies")).Value;
+        Assert.True(JsonNode.DeepEquals(stored, sent), $"Sent {sent.ToJsonString()}, stored {stored.ToJsonString()}");
     }
 
     [Theory]
@@ -167,20 +169,57 @@ public sealed class WritePolicyCheckTests : IDisposable
         Assert.Equal(0, batch.OrphanDeletedCount);
     }
 
-    /// <summary>The API's answer to text it cannot read as a policy: a 400 with no field map.</summary>
-    [Fact]
-    public async Task FileTheApiCannotRead_IsRefused_WithTheApiMessage()
+    /// <summary>
+    /// A refused file is never written, so its stored document can differ from it in ways a write
+    /// would have settled: the identifier's case, or an identifier changed under the same pinned id.
+    /// </summary>
+    [Theory]
+    [InlineData("Owner-Edits")]
+    [InlineData("name-before-the-change")]
+    public async Task Clean_DeletesNoStoredPolicy_WhileAFileIsRefused(string storedIdentifier)
     {
-        _api.Answer = _ => FakeApi.Json(
-            HttpStatusCode.BadRequest,
-            """{"title":"Malformed JSON","status":400,"detail":"The request body contains malformed JSON."}""");
+        const string id = "Vq3xT8mKp2LrN9wZ5yHcB12";
+        _api.Answer = _ => FakeApi.Json(HttpStatusCode.UnprocessableEntity, Refused);
+        string path = WritePolicy("owner-edits");
+        JsonObject file = JsonNode.Parse(await File.ReadAllTextAsync(path))!.AsObject();
+        file["@metadata"] = new JsonObject { ["@id"] = id };
+        await File.WriteAllTextAsync(path, file.ToJsonString());
+        _store.Seed("WritePolicies", id, new JsonObject { ["identifier"] = storedIdentifier, ["layoutId"] = Layout });
+
+        SyncBatchResult batch = await CreateSync().SyncAllAsync(_layoutsPath, cleanOrphans: true);
+
+        Assert.Equal([storedIdentifier], StoredPolicies());
+        Assert.Equal(0, batch.OrphanDeletedCount);
+        Assert.Contains(_log.At(LogLevel.Warning), line => line.Contains("no stored write policy is deleted"));
+    }
+
+    [Fact]
+    public async Task Clean_StillDeletesAnOrphanedPolicy_WhenNoFileIsRefused()
+    {
+        _api.Answer = _ => FakeApi.Json(HttpStatusCode.OK, Valid);
+        WritePolicy("owner-edits");
+        _store.Seed("WritePolicies", "Vq3xT8mKp2LrN9wZ5yHcB12", new JsonObject { ["identifier"] = "gone", ["layoutId"] = Layout });
+
+        await CreateSync().SyncAllAsync(_layoutsPath, cleanOrphans: true);
+
+        Assert.Equal(["owner-edits"], StoredPolicies());
+    }
+
+    /// <summary>The API's answer to text it cannot read as a policy: a 400 with no field map.</summary>
+    [Theory]
+    [InlineData("""{"title":"Malformed JSON","status":400,"detail":"The body is malformed."}""", "Malformed JSON: The body is malformed.")]
+    [InlineData("""{"status":400,"detail":"The body is malformed."}""", "The body is malformed.")]
+    [InlineData("""{"title":"Malformed JSON"}""", "Malformed JSON")]
+    public async Task FileTheApiCannotRead_IsRefused_WithTheApiMessage(string answer, string expected)
+    {
+        _api.Answer = _ => FakeApi.Json(HttpStatusCode.BadRequest, answer);
         WritePolicy("broken");
 
         SyncBatchResult batch = await CreateSync().SyncAllAsync(_layoutsPath);
 
         Assert.Equal(1, batch.FailedCount);
         Assert.Empty(StoredPolicies());
-        Assert.Contains("Malformed JSON: The request body contains malformed JSON.", Assert.Single(_log.At(LogLevel.Error)));
+        Assert.EndsWith($": {expected}", Assert.Single(_log.At(LogLevel.Error)));
     }
 
     [Fact]
@@ -217,6 +256,8 @@ public sealed class WritePolicyCheckTests : IDisposable
         // Anything can answer 200 at an address, a web page included.
         { "web page", HttpStatusCode.OK, "<html></html>", "not a write-policy check answer" },
         { "other JSON", HttpStatusCode.OK, """{"status":"healthy"}""", "not a write-policy check answer" },
+        { "valid and refused at once", HttpStatusCode.OK, """{"valid":true,"errors":{"a":["b"]}}""", "not a write-policy check answer" },
+        { "a key given twice", HttpStatusCode.OK, """{"valid":false,"valid":true}""", "not a write-policy check answer" },
         { "redirect", HttpStatusCode.Redirect, "", "302" },
         { "bare 400", HttpStatusCode.BadRequest, "Bad Request", "400" },
         { "bare 422", HttpStatusCode.UnprocessableEntity, "{}", "422" },
@@ -234,6 +275,31 @@ public sealed class WritePolicyCheckTests : IDisposable
         WritePolicy("owner-edits");
 
         await AssertSyncedUncheckedAsync(CreateSync(), expectedReason);
+    }
+
+    [Fact]
+    public async Task AnswerInAnUnknownCharset_IsNotACheck_AndDoesNotStopTheRun()
+    {
+        _api.Answer = _ =>
+        {
+            HttpResponseMessage response = FakeApi.Json(HttpStatusCode.NotFound, "gone");
+            response.Content.Headers.ContentType!.CharSet = "no-such-charset";
+            return response;
+        };
+        WritePolicy("owner-edits");
+
+        await AssertSyncedUncheckedAsync(CreateSync(), "does not have the check");
+    }
+
+    /// <summary>--update-only and a dry run write nothing, so the warning must not say the file was synced.</summary>
+    [Fact]
+    public async Task NotCheckedWarning_DoesNotClaimTheFileWasSynced()
+    {
+        WritePolicy("owner-edits");
+
+        await CreateSync(apiUrl: null).SyncAllAsync(_layoutsPath, dryRun: true);
+
+        Assert.DoesNotContain("synced", Assert.Single(_log.At(LogLevel.Warning)));
     }
 
     [Theory]
@@ -321,6 +387,24 @@ public sealed class WritePolicyCheckTests : IDisposable
         Assert.False((await sync.SyncFileAsync(path, _layoutsPath)).Success);
     }
 
+    [Fact]
+    public async Task WatchMode_KeepsCountingAnUncheckedFile_UntilThatFileIsChecked()
+    {
+        string policy = WritePolicy("owner-edits");
+        DocumentSyncService sync = CreateSync();
+        _api.Answer = _ => FakeApi.Json(HttpStatusCode.NotFound, "");
+        await sync.SyncAllAsync(_layoutsPath);
+
+        await sync.SyncFileAsync(Write("sections", "hero"), _layoutsPath);
+        Assert.Equal(1, sync.UncheckedWritePolicyCount);
+        // Saving another file does not repeat the warning.
+        Assert.Single(_log.At(LogLevel.Warning));
+
+        _api.Answer = _ => FakeApi.Json(HttpStatusCode.OK, Valid);
+        await sync.SyncFileAsync(policy, _layoutsPath);
+        Assert.Equal(0, sync.UncheckedWritePolicyCount);
+    }
+
     // ── Busy or starting API: wait, then ask again ─────────────────────────────
 
     [Fact]
@@ -344,12 +428,38 @@ public sealed class WritePolicyCheckTests : IDisposable
         Assert.Equal(0, sync.UncheckedWritePolicyCount);
     }
 
+    /// <summary>
+    /// A busy answer says nothing about the next file. Each later one is asked once, without the
+    /// waits, so a run against an API that stays busy does not take minutes per file.
+    /// </summary>
     [Theory]
     [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.BadGateway)]
     [InlineData(HttpStatusCode.ServiceUnavailable)]
-    public async Task ApiThatStaysBusy_IsGivenUpOn_ForTheRestOfTheRun(HttpStatusCode status)
+    public async Task BusyApi_IsStillAskedAboutTheNextFile_WithoutWaitingAgain(HttpStatusCode status)
     {
-        _api.Answer = _ => FakeApi.Json(status, "");
+        _api.Answer = body => body.Contains("broken")
+            ? FakeApi.Json(HttpStatusCode.UnprocessableEntity, Refused)
+            : FakeApi.Json(status, "");
+        WritePolicy("a-first");
+        WritePolicy("b-second");
+        WritePolicy("c-broken");
+
+        DocumentSyncService sync = CreateSync();
+        SyncBatchResult batch = await sync.SyncAllAsync(_layoutsPath);
+
+        Assert.Equal(5, _api.Requests.Count);
+        Assert.Equal(2, _waits.Count);
+        Assert.Equal(2, sync.UncheckedWritePolicyCount);
+        Assert.Equal(1, batch.FailedCount);
+        Assert.Equal(["a-first", "b-second"], StoredPolicies());
+    }
+
+    /// <summary>A gateway takes up to minutes to give up, so asking it about every file would stall the run.</summary>
+    [Fact]
+    public async Task ApiBehindAGatewayThatTimesOut_IsGivenUpOn_ForTheRestOfTheRun()
+    {
+        _api.Answer = _ => FakeApi.Json(HttpStatusCode.GatewayTimeout, "");
         WritePolicy("one");
         WritePolicy("two");
 
@@ -358,7 +468,6 @@ public sealed class WritePolicyCheckTests : IDisposable
 
         Assert.Equal(3, _api.Requests.Count);
         Assert.Equal(2, sync.UncheckedWritePolicyCount);
-        Assert.Equal(["one", "two"], StoredPolicies());
     }
 
     // ── --strict ───────────────────────────────────────────────────────────────
@@ -386,6 +495,10 @@ public sealed class WritePolicyCheckTests : IDisposable
     // Another database is served by some other API, whose rules may differ, so it is not guessed.
     [InlineData(null, "http://localhost:8080", "my-test-db", null)]
     [InlineData(null, "https://db.example.test", "coreConvention", null)]
+    // The same name on another machine or another port is another database.
+    [InlineData(null, "http://10.2.3.4:8080", "coreConvention", null)]
+    [InlineData(null, "http://localhost:8081", "coreConvention", null)]
+    [InlineData(null, "http://127.0.0.1:8080", "coreConvention", "http://localhost:7071/api/write-policy-check")]
     [InlineData("https://api.example.test", "https://db.example.test", "coreConvention", "https://api.example.test/api/write-policy-check")]
     [InlineData("http://localhost:7099/", "http://localhost:8080", "my-test-db", "http://localhost:7099/api/write-policy-check")]
     public void Target_IsTheGivenApi_OrTheLocalDefault_OrNone(string? apiUrl, string ravenUrl, string database, string? expected)
@@ -394,6 +507,62 @@ public sealed class WritePolicyCheckTests : IDisposable
             apiUrl, new RavenDbOptions { Url = ravenUrl, Database = database });
 
         Assert.Equal(expected, target.Endpoint?.ToString());
+    }
+
+    /// <summary>The API in the settings file serves the database in the settings file, not whatever the command line names.</summary>
+    [Theory]
+    [InlineData(null, null, null, "https://api-a.example.test")]
+    [InlineData(null, "https://db-a.example.test/", "TENANT-A", "https://api-a.example.test")]
+    [InlineData(null, "https://db-b.example.test", null, null)]
+    [InlineData(null, null, "tenant-b", null)]
+    [InlineData("https://api-b.example.test", "https://db-b.example.test", null, "https://api-b.example.test")]
+    public void ConfiguredApi_IsUsedOnlyForTheConfiguredDatabase(
+        string? cliApiUrl, string? cliRavenUrl, string? cliDatabase, string? expected)
+    {
+        RavenDbOptions configured = new() { Url = "https://db-a.example.test", Database = "tenant-a" };
+        RavenDbOptions target = new()
+        {
+            Url = cliRavenUrl ?? configured.Url,
+            Database = cliDatabase ?? configured.Database,
+        };
+
+        Assert.Equal(expected, WritePolicyCheckTarget.ChooseApiUrl(cliApiUrl, "https://api-a.example.test", configured, target));
+    }
+
+    /// <summary>The real client over a real connection: it keeps no cookie and follows no redirect.</summary>
+    [Fact]
+    public async Task ProductionClient_SendsBackNoCookie_AndFollowsNoRedirect()
+    {
+        using TcpListener probe = new(IPAddress.Loopback, 0);
+        probe.Start();
+        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        using HttpListener server = new();
+        server.Prefixes.Add($"http://localhost:{port}/");
+        server.Start();
+        List<string?> cookies = [];
+        Task serving = Task.Run(async () =>
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                HttpListenerContext context = await server.GetContextAsync();
+                cookies.Add(context.Request.Headers["Cookie"]);
+                context.Response.StatusCode = 302;
+                context.Response.Headers["Location"] = "/sign-in";
+                context.Response.Headers["Set-Cookie"] = "session=abc; Path=/";
+                context.Response.Close();
+            }
+        });
+
+        using HttpClient client = WritePolicyChecker.CreateClient();
+        for (int i = 0; i < 2; i++)
+        {
+            using HttpResponseMessage response = await client.PostAsync($"http://localhost:{port}/x", new StringContent("{}"));
+            Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        }
+
+        await serving;
+        Assert.Equal([null, null], cookies);
     }
 
     [Theory]

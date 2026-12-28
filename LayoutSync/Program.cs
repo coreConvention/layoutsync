@@ -299,8 +299,11 @@ public class Program
                         ravenOptions.CertificatePath = args.CertificatePath;
                     if (!string.IsNullOrEmpty(args.CertificatePassword))
                         ravenOptions.CertificatePassword = args.CertificatePassword;
-                    if (!string.IsNullOrEmpty(args.ApiUrl))
-                        syncOptions.ApiUrl = args.ApiUrl;
+                    syncOptions.ApiUrl = WritePolicyCheckTarget.ChooseApiUrl(
+                        args.ApiUrl,
+                        syncOptions.ApiUrl,
+                        configured: configuration.GetSection("RavenDb").Get<RavenDbOptions>() ?? new(),
+                        target: ravenOptions);
 
                     // Debounce overrides: --no-debounce wins, then --debounce-ms, else
                     // whatever appsettings/default supplied. 0 is a valid explicit value
@@ -327,10 +330,8 @@ public class Program
                     services.AddSingleton<ISeedValidator, SeedAuthorshipValidator>();
                     services.AddSingleton<ISeedValidator, SeedCrossReferenceValidator>();
                     services.AddSingleton<ISeedValidator, DeadWidgetPropValidator>();
-                    // No redirects: a sign-in page must not pass for the API. The timeout covers a
-                    // hosted API that has to start first.
                     services.AddSingleton(new WritePolicyChecker(
-                        new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(60) },
+                        WritePolicyChecker.CreateClient(),
                         WritePolicyCheckTarget.Resolve(syncOptions.ApiUrl, ravenOptions)));
                     services.AddSingleton<DocumentSyncService>();
                     services.AddSingleton<FileWatcherService>();

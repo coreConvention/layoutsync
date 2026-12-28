@@ -52,13 +52,14 @@ public class DocumentSyncService(
 
     /// <summary>
     /// Write-policy files, since the most recent <see cref="SyncAllAsync"/> batch started, that the
-    /// API gave no verdict on (<see cref="WritePolicyCheckOutcome.NotChecked"/>). They are synced all
-    /// the same; <c>--strict</c> turns a non-zero count into exit code 2.
+    /// API gave no verdict on (<see cref="WritePolicyCheckOutcome.NotChecked"/>) the last time each
+    /// was synced. They are not held back; <c>--strict</c> turns a non-zero count into exit code 2.
     /// </summary>
     public int UncheckedWritePolicyCount => _uncheckedWritePolicies.Count;
 
     private readonly List<(string Path, string Reason)> _uncheckedWritePolicies = [];
     private int _checkedWritePolicyCount;
+    private int _refusedWritePolicyCount;
 
     /// <summary>
     /// Syncs all files in the layouts directory.
@@ -85,6 +86,7 @@ public class DocumentSyncService(
         PinnedIdMismatchCount = 0;
         _uncheckedWritePolicies.Clear();
         _checkedWritePolicyCount = 0;
+        _refusedWritePolicyCount = 0;
         _writePolicyChecker.Reset();
 
         // Track synced documents per collection for orphan detection, one bucket per collection.
@@ -170,6 +172,17 @@ public class DocumentSyncService(
         }
 
         DocumentCollisionCount = claims.CollisionCount;
+
+        // A refused file is not written, so its stored document may still carry an identifier the
+        // file no longer has (or has in another case) and look like an orphan. Deleting it would
+        // leave the tenant with no policy, so this run deletes none.
+        string writePolicies = DocumentType.WritePolicy.GetCollection();
+        if (_refusedWritePolicyCount > 0 && syncedIdentifiers.Remove(writePolicies) && cleanOrphans)
+        {
+            _logger.LogWarning(
+                "--clean skipped {Collection}: the API refused {Count} write-policy file(s), so no stored write policy is deleted. Fix the files and run again.",
+                writePolicies, _refusedWritePolicyCount);
+        }
 
         // Always detect orphans in static collections (deletion is conditional on cleanOrphans flag)
         await DetectOrphansAsync(batch, syncedIdentifiers, cleanOrphans, dryRun, ct);
@@ -262,10 +275,11 @@ public class DocumentSyncService(
             return ReadFailure(filePath);
 
         // Each save asks the API again, and is reported on its own: there is no batch summary here.
-        _uncheckedWritePolicies.Clear();
+        // Other files' missing verdicts stay counted, so a --strict run still ends with them.
+        _uncheckedWritePolicies.RemoveAll(file => file.Path == doc.RelativePath);
         _writePolicyChecker.Reset();
         SyncResult result = await SyncDocumentAsync(doc, dryRun, claims: null, ct);
-        LogUncheckedWritePolicies();
+        LogUncheckedWritePolicies(_uncheckedWritePolicies.Where(file => file.Path == doc.RelativePath));
         return result;
     }
 
@@ -460,6 +474,7 @@ public class DocumentSyncService(
         switch (check.Outcome)
         {
             case WritePolicyCheckOutcome.Refused:
+                _refusedWritePolicyCount++;
                 _logger.LogError("Write policy refused by the API, not synced: {Path}: {Reason}", doc.RelativePath, check.Detail);
                 return SyncResult.Failed(doc, SyncAction.Skipped, $"Refused by the API: {check.Detail}");
 
@@ -474,15 +489,15 @@ public class DocumentSyncService(
     }
 
     /// <summary>One warning per reason, naming the files, so an unchecked policy never passes for a checked one.</summary>
-    private void LogUncheckedWritePolicies()
+    private void LogUncheckedWritePolicies(IEnumerable<(string Path, string Reason)> notChecked)
     {
-        foreach (IGrouping<string, string> group in _uncheckedWritePolicies.GroupBy(file => file.Reason, file => file.Path))
+        foreach (IGrouping<string, string> group in notChecked.GroupBy(file => file.Reason, file => file.Path))
         {
             string[] files = [.. group];
             string named = string.Join(", ", files.Take(SyncFailureGate.MaxNamedFailures));
             string more = files.Length > SyncFailureGate.MaxNamedFailures ? $" and {files.Length - SyncFailureGate.MaxNamedFailures} more" : "";
             _logger.LogWarning(
-                "{Count} write-policy file(s) were NOT checked: {Reason}. They are synced without the check, so a mistake in one is not reported. --strict fails the run (exit code 2). Files: {Files}",
+                "{Count} write-policy file(s) were NOT checked: {Reason}. This does not hold them back, so a mistake in one goes unreported. --strict fails the run (exit code 2). Files: {Files}",
                 files.Length, group.Key, named + more);
         }
     }
@@ -1154,7 +1169,7 @@ public class DocumentSyncService(
                 _checkedWritePolicyCount, _writePolicyChecker.Target.BaseUrl);
         }
 
-        LogUncheckedWritePolicies();
+        LogUncheckedWritePolicies(_uncheckedWritePolicies);
 
         if (batch.FailedCount > 0)
         {

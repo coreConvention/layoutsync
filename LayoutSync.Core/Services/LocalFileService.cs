@@ -351,7 +351,7 @@ public class LocalFileService(ILogger<LocalFileService> logger)
     /// </summary>
     public static DocumentType DetermineDocumentType(string relativePath)
     {
-        string[] parts = relativePath.Split('/');
+        string[] parts = relativePath.Replace('\\', '/').Split('/');
 
         // Check folder-based types (collection-based structure)
         if (parts.Length >= 2 && CollectionFolders.ByFolder.TryGetValue(parts[1], out DocumentType type))

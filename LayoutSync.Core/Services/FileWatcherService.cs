@@ -390,6 +390,43 @@ public class FileWatcherService(
         }
     }
 
+    /// <summary>
+    /// Why the document of a file reported as deleted must stay, or null when it is to be deleted.
+    /// A deletion says only that the path was gone for a moment: an editor that saves by deleting
+    /// and recreating the file raises one too, and applying it would delete the document the save
+    /// had just written (issue #23). A write policy also stays while another file in its layout
+    /// still declares it: after a rename the new file normally replaces the document, but if the API
+    /// refuses that file, deleting the old document would leave the tenant with no policy.
+    /// </summary>
+    private async Task<string?> ReasonToKeepAsync(string filePath, TrackedFile tracked)
+    {
+        if (File.Exists(filePath))
+            return "the file is there again";
+        if (tracked.DocumentType != DocumentType.WritePolicy)
+            return null;
+
+        string layout = Path.GetRelativePath(_layoutsPath, filePath).Replace('\\', '/').Split('/')[0];
+        foreach (string other in _fileService.DiscoverFiles(_layoutsPath, layout, _cliArgs.ExcludeCollections, _cliArgs.ExcludeLayouts))
+        {
+            string otherPath = Path.GetRelativePath(_layoutsPath, other);
+            if (LocalFileService.DetermineDocumentType(otherPath) != DocumentType.WritePolicy)
+                continue;
+
+            SyncDocument? doc = await _fileService.ReadDocumentAsync(other, _layoutsPath);
+            if (doc is null)
+                return $"{otherPath} cannot be read and may declare it";
+            // RavenDB matches identifiers and ids case-insensitively. An id counts only when the sync applies it.
+            if (string.Equals(doc.Identifier, tracked.Identifier, StringComparison.OrdinalIgnoreCase)
+                || (_cliArgs.PreserveIds && tracked.RavenDocumentId is { Length: > 0 } id
+                    && string.Equals(doc.Id, id, StringComparison.OrdinalIgnoreCase)))
+            {
+                return $"{otherPath} declares it";
+            }
+        }
+
+        return null;
+    }
+
     private async Task ProcessPendingDeletions(object? state)
     {
         // Shares the gate with ProcessPendingFiles: a delete must not race a
@@ -411,6 +448,12 @@ public class FileWatcherService(
                 try
                 {
                     string relativePath = Path.GetRelativePath(_layoutsPath, filePath);
+                    if (await ReasonToKeepAsync(filePath, tracked) is { } reason)
+                    {
+                        _logger.LogInformation("Kept in DB: {Path} ({Identifier}): {Reason}", relativePath, tracked.Identifier, reason);
+                        continue;
+                    }
+
                     // A --dry-run deletes nothing (the sync logs "Would DELETE" next), so its header is
                     // worded as a preview, like the batch sync's "Would delete orphan" (issue #59).
                     if (_dryRun)
