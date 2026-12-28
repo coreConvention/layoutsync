@@ -127,7 +127,8 @@ public sealed class LiveCleanRecordsTests : IAsyncLifetime
                 new RelativeDateResolver(NullLogger<RelativeDateResolver>.Instance),
                 [],
                 new SyncOptions(),
-                args)
+                args,
+                WritePolicyChecks.WithoutApi())
             .SyncAllAsync(LayoutsPath, Layout, dryRun: false, cleanOrphans: true);
 
         Assert.Equal(0, batch.FailedCount);

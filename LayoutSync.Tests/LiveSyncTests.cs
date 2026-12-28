@@ -79,7 +79,8 @@ public sealed class LiveSyncTests : IAsyncLifetime
             new RelativeDateResolver(NullLogger<RelativeDateResolver>.Instance),
             [],
             new SyncOptions(),
-            new CommandLineArgs { PreserveIds = true });
+            new CommandLineArgs { PreserveIds = true },
+            WritePolicyChecks.WithoutApi());
     }
 
     public async Task DisposeAsync()

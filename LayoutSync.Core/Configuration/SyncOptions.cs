@@ -28,6 +28,13 @@ public class SyncOptions
     /// Delay between retry attempts in milliseconds.
     /// </summary>
     public int RetryDelayMs { get; set; } = 1000;
+
+    /// <summary>
+    /// Address of the API that serves the target database, asked about each write-policy file before
+    /// it is synced (<c>--api-url</c>). Unset: the default local API when the target is the default
+    /// local database, otherwise none, and the files are reported as not checked.
+    /// </summary>
+    public string? ApiUrl { get; set; }
 }
 
 /// <summary>

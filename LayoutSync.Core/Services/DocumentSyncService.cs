@@ -19,7 +19,8 @@ public class DocumentSyncService(
     RelativeDateResolver relativeDateResolver,
     IEnumerable<ISeedValidator> validators,
     SyncOptions options,
-    CommandLineArgs cliArgs)
+    CommandLineArgs cliArgs,
+    WritePolicyChecker writePolicyChecker)
 {
     private readonly ILogger<DocumentSyncService> _logger = logger;
     private readonly LocalFileService _fileService = fileService;
@@ -31,6 +32,7 @@ public class DocumentSyncService(
     private readonly IEnumerable<ISeedValidator> _validators = validators;
     private readonly SyncOptions _options = options;
     private readonly CommandLineArgs _cliArgs = cliArgs;
+    private readonly WritePolicyChecker _writePolicyChecker = writePolicyChecker;
 
     /// <summary>
     /// Stored documents that two or more files collided on in the most recent
@@ -47,6 +49,16 @@ public class DocumentSyncService(
     /// under the pinned one; <c>--strict</c> turns a non-zero count into exit code 2. See issue #46.
     /// </summary>
     public int PinnedIdMismatchCount { get; private set; }
+
+    /// <summary>
+    /// Write-policy files, since the most recent <see cref="SyncAllAsync"/> batch started, that the
+    /// API gave no verdict on (<see cref="WritePolicyCheckOutcome.NotChecked"/>). They are synced all
+    /// the same; <c>--strict</c> turns a non-zero count into exit code 2.
+    /// </summary>
+    public int UncheckedWritePolicyCount => _uncheckedWritePolicies.Count;
+
+    private readonly List<(string Path, string Reason)> _uncheckedWritePolicies = [];
+    private int _checkedWritePolicyCount;
 
     /// <summary>
     /// Syncs all files in the layouts directory.
@@ -71,6 +83,9 @@ public class DocumentSyncService(
         foreach (ISeedValidator validator in _validators)
             validator.Reset();
         PinnedIdMismatchCount = 0;
+        _uncheckedWritePolicies.Clear();
+        _checkedWritePolicyCount = 0;
+        _writePolicyChecker.Reset();
 
         // Track synced documents per collection for orphan detection, one bucket per collection.
         // Each bucket holds (layoutId, identifier) COMPOSITE keys (see OrphanTrackingKey), not bare
@@ -243,9 +258,15 @@ public class DocumentSyncService(
     public async Task<SyncResult> SyncFileAsync(string filePath, string layoutsPath, bool dryRun = false, CancellationToken ct = default)
     {
         SyncDocument? doc = await _fileService.ReadDocumentAsync(filePath, layoutsPath);
-        return doc == null
-            ? ReadFailure(filePath)
-            : await SyncDocumentAsync(doc, dryRun, claims: null, ct);
+        if (doc == null)
+            return ReadFailure(filePath);
+
+        // Each save asks the API again, and is reported on its own: there is no batch summary here.
+        _uncheckedWritePolicies.Clear();
+        _writePolicyChecker.Reset();
+        SyncResult result = await SyncDocumentAsync(doc, dryRun, claims: null, ct);
+        LogUncheckedWritePolicies();
+        return result;
     }
 
     private static SyncResult ReadFailure(string filePath) =>
@@ -317,6 +338,14 @@ public class DocumentSyncService(
         _relativeDateResolver.ResolveInDocument(contentToSync, syncInstant);
 
         doc.WrappedContent = contentToSync;
+
+        // Ask the API before anything else decides this file's fate, dry runs and unchanged documents
+        // included: a refused policy that is already stored needs reporting as much as a new one.
+        if (doc.DocumentType == DocumentType.WritePolicy
+            && await RefuseWritePolicyAsync(doc, contentToSync, ct) is { } refusedPolicy)
+        {
+            return refusedPolicy;
+        }
 
         // Look up in database
         (string? existingDocId, JsonObject? existingDoc, string? existingChangeVector) =
@@ -416,6 +445,45 @@ public class DocumentSyncService(
             sw.Stop();
             _logger.LogError(ex, "Sync failed: {Path}", doc.RelativePath);
             return SyncResult.Failed(doc, existingDocId == null ? SyncAction.Created : SyncAction.Replaced, ex.Message, ex, sw.Elapsed);
+        }
+    }
+
+    /// <summary>
+    /// The failed result for a write policy the API refuses, or null when the file may be synced:
+    /// the API accepts it, or gave no verdict (which is counted, and reported by
+    /// <see cref="LogUncheckedWritePolicies"/>). A missing verdict does not stop the sync, because
+    /// syncing with no API running is normal and the API ignores a stored rule it would refuse.
+    /// </summary>
+    private async Task<SyncResult?> RefuseWritePolicyAsync(SyncDocument doc, JsonObject content, CancellationToken ct)
+    {
+        WritePolicyCheckResult check = await _writePolicyChecker.CheckAsync(content, ct);
+        switch (check.Outcome)
+        {
+            case WritePolicyCheckOutcome.Refused:
+                _logger.LogError("Write policy refused by the API, not synced: {Path}: {Reason}", doc.RelativePath, check.Detail);
+                return SyncResult.Failed(doc, SyncAction.Skipped, $"Refused by the API: {check.Detail}");
+
+            case WritePolicyCheckOutcome.NotChecked:
+                _uncheckedWritePolicies.Add((doc.RelativePath, check.Detail));
+                return null;
+
+            default:
+                _checkedWritePolicyCount++;
+                return null;
+        }
+    }
+
+    /// <summary>One warning per reason, naming the files, so an unchecked policy never passes for a checked one.</summary>
+    private void LogUncheckedWritePolicies()
+    {
+        foreach (IGrouping<string, string> group in _uncheckedWritePolicies.GroupBy(file => file.Reason, file => file.Path))
+        {
+            string[] files = [.. group];
+            string named = string.Join(", ", files.Take(SyncFailureGate.MaxNamedFailures));
+            string more = files.Length > SyncFailureGate.MaxNamedFailures ? $" and {files.Length - SyncFailureGate.MaxNamedFailures} more" : "";
+            _logger.LogWarning(
+                "{Count} write-policy file(s) were NOT checked: {Reason}. They are synced without the check, so a mistake in one is not reported. --strict fails the run (exit code 2). Files: {Files}",
+                files.Length, group.Key, named + more);
         }
     }
 
@@ -1078,6 +1146,15 @@ public class DocumentSyncService(
                 dryRun ? "would be skipped" : "skipped",
                 dryRun ? UpdateOnlyMode.WouldSkipReason : UpdateOnlyMode.SkippedReason);
         }
+
+        if (_checkedWritePolicyCount > 0)
+        {
+            _logger.LogInformation(
+                "Write policies: {Count} checked by {Api} and accepted",
+                _checkedWritePolicyCount, _writePolicyChecker.Target.BaseUrl);
+        }
+
+        LogUncheckedWritePolicies();
 
         if (batch.FailedCount > 0)
         {

@@ -58,7 +58,8 @@ public sealed class BatchSummaryTests : IDisposable
         new RelativeDateResolver(NullLogger<RelativeDateResolver>.Instance),
         [],
         new SyncOptions(),
-        new CommandLineArgs());
+        new CommandLineArgs(),
+        WritePolicyChecks.WithoutApi());
 
     private static JsonObject Section(string identifier, string variant = "default") => new()
     {

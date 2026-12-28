@@ -95,7 +95,8 @@ public sealed class WatcherConfirmationTests : IDisposable
             new RelativeDateResolver(NullLogger<RelativeDateResolver>.Instance),
             [],
             new SyncOptions(),
-            new CommandLineArgs());
+            new CommandLineArgs(),
+            WritePolicyChecks.WithoutApi());
         FileWatcherService watcher = new(_log.For<FileWatcherService>(), sync, files, new SyncOptions(), new CommandLineArgs());
 
         SyncBatchResult initial = await sync.SyncAllAsync(_layoutsPath, dryRun: dryRun);
