@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Http.Headers;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -146,10 +145,14 @@ public sealed class WritePolicyChecker(
             catch (HttpRequestException ex)
             {
                 problem = $"the API at {Target.BaseUrl} could not be reached ({OneLine(ex.Message)})";
-                // Nothing listens there, which waiting does not change. This is the ordinary case of
-                // a local sync with no API running, so it must not cost seconds.
-                if (ex.InnerException is SocketException { SocketErrorCode: SocketError.ConnectionRefused })
+                // No connection at all is the ordinary case of a sync with no API running, and an
+                // address that never answers already took its time. Only a dropped one is tried again.
+                if (ex.HttpRequestError is HttpRequestError.ConnectionError
+                    or HttpRequestError.NameResolutionError
+                    or HttpRequestError.SecureConnectionError)
+                {
                     return Unavailable(problem);
+                }
             }
 
             if (attempt == MaxAttempts)

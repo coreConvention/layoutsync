@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json.Nodes;
 using LayoutSync.Configuration;
@@ -237,11 +236,13 @@ public sealed class WritePolicyCheckTests : IDisposable
         await AssertSyncedUncheckedAsync(CreateSync(), expectedReason);
     }
 
-    [Fact]
-    public async Task UnreachableApi_LeavesTheFilesSynced_AndIsAskedOnlyOnce()
+    [Theory]
+    [InlineData(HttpRequestError.ConnectionError)]
+    [InlineData(HttpRequestError.NameResolutionError)]
+    [InlineData(HttpRequestError.SecureConnectionError)]
+    public async Task UnreachableApi_LeavesTheFilesSynced_AndIsAskedOnlyOnce(HttpRequestError error)
     {
-        _api.Answer = _ => throw new HttpRequestException(
-            "No connection", new SocketException((int)SocketError.ConnectionRefused));
+        _api.Answer = _ => throw new HttpRequestException(error, "No connection");
         WritePolicy("one");
         WritePolicy("two");
         WritePolicy("three");
@@ -254,6 +255,23 @@ public sealed class WritePolicyCheckTests : IDisposable
         Assert.Single(_api.Requests);
         Assert.Empty(_waits);
         Assert.Contains("3 write-policy file(s) were NOT checked", Assert.Single(_log.At(LogLevel.Warning)));
+    }
+
+    [Fact]
+    public async Task ConnectionDroppedMidAnswer_IsTriedAgain()
+    {
+        int calls = 0;
+        _api.Answer = _ => ++calls == 1
+            ? throw new HttpRequestException(HttpRequestError.ResponseEnded, "Dropped")
+            : FakeApi.Json(HttpStatusCode.OK, """{"valid":true}""");
+        WritePolicy("one");
+
+        DocumentSyncService sync = CreateSync();
+        await sync.SyncAllAsync(_layoutsPath);
+
+        Assert.Equal(0, sync.UncheckedWritePolicyCount);
+        Assert.Equal(2, _api.Requests.Count);
+        Assert.Single(_waits);
     }
 
     [Fact]
