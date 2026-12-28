@@ -36,6 +36,9 @@ public class CommandLineArgs
     /// </summary>
     public bool UpdateOnly { get; init; }
     public bool Strict { get; init; }
+
+    /// <summary><c>--api-url</c>: the API asked about each write-policy file (<see cref="SyncOptions.ApiUrl"/>).</summary>
+    public string? ApiUrl { get; init; }
     public bool AllowRemoteSync { get; init; }
     public bool AllowCrossWorktreeSync { get; init; }
 

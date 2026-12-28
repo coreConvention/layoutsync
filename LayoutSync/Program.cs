@@ -45,6 +45,11 @@ public class Program
             description: "Password for the .pfx certificate (if password-protected)")
         { IsRequired = false };
 
+        Option<string> apiUrlOption = new(
+            aliases: ["--api-url"],
+            description: "Address of the API that serves the target database, for example https://api.example.com. Every write-policy file is sent to it to be checked before it is synced (--dry-run too); the check stores nothing. A file the API refuses is not synced, and a --sync-once run exits with code 5. Default: http://localhost:7071 when the target is coreConvention on localhost:8080, otherwise none. A file the API gives no verdict on is not held back; it is reported as not checked, which --strict turns into exit code 2.")
+        { IsRequired = false };
+
         Option<string> layoutOption = new(
             aliases: ["--layout", "-l"],
             description: "Specific layout to watch (default: all)")
@@ -62,7 +67,7 @@ public class Program
 
         Option<bool> syncOnceOption = new(
             aliases: ["--sync-once"],
-            description: "Sync once and exit (no watch mode). Exits with code 5 if any document failed to sync (a file could not be read or parsed, writing its document failed, or --clean could not delete an orphan), with or without --strict; 5 takes precedence over --strict's code 2. See issues #36 and #37.")
+            description: "Sync once and exit (no watch mode). Exits with code 5 if any document failed to sync (a file could not be read or parsed, the API refused a write policy, writing its document failed, or --clean could not delete an orphan), with or without --strict; 5 takes precedence over --strict's code 2. See issues #36 and #37.")
         { IsRequired = false };
 
         Option<bool> validateOnlyOption = new(
@@ -114,7 +119,7 @@ public class Program
 
         Option<bool> strictOption = new(
             aliases: ["--strict"],
-            description: "Exit non-zero (code 2) if the sync flagged anything: duplicate identifiers, document collisions (files that resolve to the same stored document; those files are never synced, with or without --strict), pinned id mismatches (a file whose @metadata.@id is not the id its document is already stored under; the document keeps its stored id), or seed-validator warnings (e.g. raw-NanoID authorship). Detection only — nothing is auto-deleted. Intended for CI.")
+            description: "Exit non-zero (code 2) if the sync flagged anything: duplicate identifiers, document collisions (files that resolve to the same stored document; those files are never synced, with or without --strict), pinned id mismatches (a file whose @metadata.@id is not the id its document is already stored under; the document keeps its stored id), write policies the API gave no verdict on (see --api-url), or seed-validator warnings (e.g. raw-NanoID authorship). Detection only — nothing is auto-deleted. Intended for CI.")
         { IsRequired = false };
 
         Option<bool> allowRemoteSyncOption = new(
@@ -145,6 +150,7 @@ public class Program
             databaseOption,
             certPathOption,
             certPasswordOption,
+            apiUrlOption,
             layoutOption,
             excludeCollectionOption,
             excludeLayoutOption,
@@ -174,6 +180,7 @@ public class Program
                     Database = context.ParseResult.GetValueForOption(databaseOption),
                     CertificatePath = context.ParseResult.GetValueForOption(certPathOption),
                     CertificatePassword = context.ParseResult.GetValueForOption(certPasswordOption),
+                    ApiUrl = context.ParseResult.GetValueForOption(apiUrlOption),
                     Layout = context.ParseResult.GetValueForOption(layoutOption),
                     // `?? []`: GetValueForOption returns null (not an empty array) when a
                     // ZeroOrMore option is absent — the POCO's `= []` initializer cannot
@@ -258,6 +265,15 @@ public class Program
                 return 1;
             }
 
+            // Before the host is built: a mistyped address must stop the run, not turn into files that
+            // were never checked.
+            string? apiUrl = string.IsNullOrEmpty(args.ApiUrl) ? configuration["SyncOptions:ApiUrl"] : args.ApiUrl;
+            if (WritePolicyCheckTarget.ValidateUrl(apiUrl) is { } apiUrlError)
+            {
+                Log.Error("{ApiUrlError}", apiUrlError);
+                return 1;
+            }
+
             if (args.UpdateOnly)
                 Log.Information("Update-only mode - documents that are not stored yet will be skipped, never created");
 
@@ -283,6 +299,11 @@ public class Program
                         ravenOptions.CertificatePath = args.CertificatePath;
                     if (!string.IsNullOrEmpty(args.CertificatePassword))
                         ravenOptions.CertificatePassword = args.CertificatePassword;
+                    syncOptions.ApiUrl = WritePolicyCheckTarget.ChooseApiUrl(
+                        args.ApiUrl,
+                        syncOptions.ApiUrl,
+                        configured: configuration.GetSection("RavenDb").Get<RavenDbOptions>() ?? new(),
+                        target: ravenOptions);
 
                     // Debounce overrides: --no-debounce wins, then --debounce-ms, else
                     // whatever appsettings/default supplied. 0 is a valid explicit value
@@ -309,6 +330,9 @@ public class Program
                     services.AddSingleton<ISeedValidator, SeedAuthorshipValidator>();
                     services.AddSingleton<ISeedValidator, SeedCrossReferenceValidator>();
                     services.AddSingleton<ISeedValidator, DeadWidgetPropValidator>();
+                    services.AddSingleton(new WritePolicyChecker(
+                        WritePolicyChecker.CreateClient(),
+                        WritePolicyCheckTarget.Resolve(syncOptions.ApiUrl, ravenOptions)));
                     services.AddSingleton<DocumentSyncService>();
                     services.AddSingleton<FileWatcherService>();
                 })
@@ -488,6 +512,7 @@ public class Program
             //   • duplicate entity identifiers (RavenDbService)
             //   • document collisions — files resolving to one stored document (DocumentSyncService, #28)
             //   • pinned id mismatches — a file's @metadata.@id is not its stored document's id (DocumentSyncService, #46)
+            //   • write policies the API gave no verdict on (WritePolicyChecker)
             //   • raw-NanoID authorship warnings (SeedAuthorshipValidator, #308)
             //   • dangling / unpinned-target cross-references (SeedCrossReferenceValidator, #300)
             //   • dead/no-op widget props on sections (DeadWidgetPropValidator, #984)
@@ -502,6 +527,7 @@ public class Program
                     ravenService.DuplicateEntityIdentifierCount,
                     syncService.DocumentCollisionCount,
                     syncService.PinnedIdMismatchCount,
+                    syncService.UncheckedWritePolicyCount,
                     host.Services.GetServices<ISeedValidator>());
 
                 foreach (string offense in offenses)

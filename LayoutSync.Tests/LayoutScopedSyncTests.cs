@@ -48,7 +48,8 @@ public sealed class LayoutScopedSyncTests : IDisposable
         new RelativeDateResolver(NullLogger<RelativeDateResolver>.Instance),
         [],
         new SyncOptions(),
-        new CommandLineArgs());
+        new CommandLineArgs(),
+        WritePolicyChecks.WithoutApi());
 
     private void WriteSeed(string layout, string folder, string fileName, JsonObject content)
     {
@@ -142,7 +143,7 @@ public sealed class LayoutScopedSyncTests : IDisposable
         Assert.Equal(1, sync.DocumentCollisionCount);
 
         IReadOnlyList<string> offenses = StrictModeGate.Offenses(
-            _store.DuplicateEntityIdentifierCount, sync.DocumentCollisionCount, sync.PinnedIdMismatchCount, validators: []);
+            _store.DuplicateEntityIdentifierCount, sync.DocumentCollisionCount, sync.PinnedIdMismatchCount, uncheckedWritePolicyCount: 0, validators: []);
         Assert.Contains(offenses, offense => offense.Contains("document collision"));
         Assert.Equal(StrictModeGate.ExitCode, StrictModeGate.ExitCodeFor(offenses));
     }
@@ -209,7 +210,7 @@ public sealed class LayoutScopedSyncTests : IDisposable
         Assert.Equal(1, sync.DocumentCollisionCount);
         Assert.Equal(
             StrictModeGate.ExitCode,
-            StrictModeGate.ExitCodeFor(StrictModeGate.Offenses(0, sync.DocumentCollisionCount, sync.PinnedIdMismatchCount, validators: [])));
+            StrictModeGate.ExitCodeFor(StrictModeGate.Offenses(0, sync.DocumentCollisionCount, sync.PinnedIdMismatchCount, uncheckedWritePolicyCount: 0, validators: [])));
     }
 
     // ── Migration: the first layout-scoped sync of an existing database ────────

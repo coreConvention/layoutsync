@@ -60,7 +60,8 @@ public sealed class CleanRecordsTests : IDisposable
                 new RelativeDateResolver(NullLogger<RelativeDateResolver>.Instance),
                 [],
                 new SyncOptions(),
-                args)
+                args,
+                WritePolicyChecks.WithoutApi())
             .SyncAllAsync(_layoutsPath, args.Layout, dryRun, cleanOrphans: args.Clean);
 
     private void WriteFile(string folder, string name, JsonObject content)

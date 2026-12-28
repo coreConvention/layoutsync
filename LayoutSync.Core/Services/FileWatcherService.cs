@@ -203,7 +203,8 @@ public class FileWatcherService(
         else
         {
             // Fallback: derive metadata from file path
-            TrackedFile? derived = DeriveTrackingFromPath(e.FullPath);
+            // (unless this path's deletion is already queued, with the document it was tracked as)
+            TrackedFile? derived = _pendingDeletionInfo.GetValueOrDefault(e.FullPath) ?? DeriveTrackingFromPath(e.FullPath);
             if (derived != null)
             {
                 _logger.LogDebug("Using derived tracking for untracked file: {Path}", e.FullPath);
@@ -300,7 +301,12 @@ public class FileWatcherService(
         // Store tracked info for processing (use a separate dictionary keyed by path)
         _pendingDeletionInfo[filePath] = tracked;
 
-        // Reset deletion debounce timer
+        ArmDeletionTimer();
+    }
+
+    /// <summary>Starts the deletion debounce over.</summary>
+    private void ArmDeletionTimer()
+    {
         _deletionDebounceTimer?.Dispose();
         _deletionDebounceTimer = new Timer(
             state => _ = ProcessPendingDeletions(state),
@@ -383,11 +389,65 @@ public class FileWatcherService(
                     _logger.LogError(ex, "Error processing file: {Path}", filePath);
                 }
             }
+
+            // A deletion held back by an unreadable file has no timer of its own.
+            if (!_pendingDeletions.IsEmpty)
+                ArmDeletionTimer();
         }
         finally
         {
             _processGate.Release();
         }
+    }
+
+    /// <summary>
+    /// The file that keeps the document of a file reported as deleted, or null when the document is
+    /// to be deleted. A deletion says only that the path was gone for a moment: an editor that saves
+    /// by deleting and recreating the file raises one too, and applying it would delete the document
+    /// the save had just written (issue #23). A write policy also stays while another file in its
+    /// layout still declares it: after a rename the new file normally replaces the document, but if
+    /// the API refuses that file, deleting the old document would leave the tenant with no policy.
+    /// <c>Known</c> is false for a file that cannot be read, which may or may not be the one.
+    /// </summary>
+    private async Task<(string Path, bool Known)?> FindKeeperAsync(string filePath, TrackedFile tracked)
+    {
+        if (File.Exists(filePath))
+            return (filePath, true);
+        if (tracked.DocumentType != DocumentType.WritePolicy)
+            return null;
+
+        // layouts/<layout>/write-policies, subfolders included, because the watcher syncs those too.
+        string[] parts = Path.GetRelativePath(_layoutsPath, filePath).Replace('\\', '/').Split('/');
+        string folder = Path.Combine(_layoutsPath, parts[0], parts[1]);
+        if (!Directory.Exists(folder))
+            return null;
+
+        string? unreadable = null;
+        EnumerationOptions anyCaseAndDepth = new()
+        {
+            RecurseSubdirectories = true,
+            MatchCasing = MatchCasing.CaseInsensitive,
+            AttributesToSkip = FileAttributes.None,
+        };
+        foreach (string other in Directory.EnumerateFiles(folder, "*.json", anyCaseAndDepth))
+        {
+            SyncDocument? doc = await _fileService.ReadDocumentAsync(other, _layoutsPath);
+            if (doc is null)
+            {
+                unreadable ??= other;
+                continue;
+            }
+
+            // RavenDB matches identifiers and ids case-insensitively. An id counts only when the sync applies it.
+            if (string.Equals(doc.Identifier, tracked.Identifier, StringComparison.OrdinalIgnoreCase)
+                || (_cliArgs.PreserveIds && tracked.RavenDocumentId is { Length: > 0 } id
+                    && string.Equals(doc.Id, id, StringComparison.OrdinalIgnoreCase)))
+            {
+                return (other, true);
+            }
+        }
+
+        return unreadable is null ? null : (unreadable, false);
     }
 
     private async Task ProcessPendingDeletions(object? state)
@@ -411,6 +471,26 @@ public class FileWatcherService(
                 try
                 {
                     string relativePath = Path.GetRelativePath(_layoutsPath, filePath);
+                    if (await FindKeeperAsync(filePath, tracked) is { } keeper)
+                    {
+                        string keeperPath = Path.GetRelativePath(_layoutsPath, keeper.Path);
+                        if (keeper.Known)
+                        {
+                            // That file now stands for the document, so deleting it later deletes the document.
+                            _trackedFiles.TryAdd(keeper.Path, tracked);
+                            _logger.LogInformation("Kept in DB: {Path} ({Identifier}): {Keeper} declares it", relativePath, tracked.Identifier, keeperPath);
+                        }
+                        else
+                        {
+                            // Still queued: ProcessPendingFiles looks again after the next saved file.
+                            _pendingDeletionInfo.TryAdd(filePath, tracked);
+                            _pendingDeletions.TryAdd(filePath, DateTime.UtcNow);
+                            _logger.LogWarning("Kept in DB: {Path} ({Identifier}) until {Keeper} can be read, because that file may declare it", relativePath, tracked.Identifier, keeperPath);
+                        }
+
+                        continue;
+                    }
+
                     // A --dry-run deletes nothing (the sync logs "Would DELETE" next), so its header is
                     // worded as a preview, like the batch sync's "Would delete orphan" (issue #59).
                     if (_dryRun)

@@ -47,7 +47,8 @@ public sealed class UpdateOnlyModeTests : IDisposable
         new RelativeDateResolver(NullLogger<RelativeDateResolver>.Instance),
         [],
         new SyncOptions(),
-        new CommandLineArgs { PreserveIds = true, UpdateOnly = updateOnly });
+        new CommandLineArgs { PreserveIds = true, UpdateOnly = updateOnly },
+        WritePolicyChecks.WithoutApi());
 
     private static JsonObject Section(string identifier, string variant) => new()
     {

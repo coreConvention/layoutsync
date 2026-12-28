@@ -57,7 +57,8 @@ public sealed class PinnedIdMismatchTests : IDisposable
         new RelativeDateResolver(NullLogger<RelativeDateResolver>.Instance),
         [],
         new SyncOptions(),
-        new CommandLineArgs { PreserveIds = true });
+        new CommandLineArgs { PreserveIds = true },
+        WritePolicyChecks.WithoutApi());
 
     private string WriteSeed(string folder, string fileName, JsonObject content)
     {
@@ -91,7 +92,7 @@ public sealed class PinnedIdMismatchTests : IDisposable
     private List<string> MismatchWarnings => [.. _log.Warnings.Where(warning => warning.StartsWith("Pinned id mismatch:"))];
 
     private IReadOnlyList<string> StrictOffenses(DocumentSyncService sync) => StrictModeGate.Offenses(
-        _store.DuplicateEntityIdentifierCount, sync.DocumentCollisionCount, sync.PinnedIdMismatchCount, validators: []);
+        _store.DuplicateEntityIdentifierCount, sync.DocumentCollisionCount, sync.PinnedIdMismatchCount, uncheckedWritePolicyCount: 0, validators: []);
 
     // ── The behaviors issue #46 asks for ───────────────────────────────────────
 

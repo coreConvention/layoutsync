@@ -64,10 +64,28 @@ Exit codes:
 |---|---|
 | `0` | Success. |
 | `1` | Error: bad configuration or input, an I/O failure, or a rejected manifest change. |
-| `2` | `--strict` was set and the sync flagged a problem: a validator warning, a duplicate identifier, a document collision (two files that resolve to the same stored document), or a [pinned id mismatch](#pinned-ids). For `remove-route` and the section-registry subcommands, any warning counts. |
+| `2` | `--strict` was set and the sync flagged a problem: a validator warning, a duplicate identifier, a document collision (two files that resolve to the same stored document), a [pinned id mismatch](#pinned-ids), or a write-policy file the API gave [no verdict on](#checking-write-policies). For `remove-route` and the section-registry subcommands, any warning counts. |
 | `3` | Refused to write to a non-local RavenDB server. Pass `--allow-remote-sync` if you mean it. `--clean-records` is refused against a non-local server even then (see [Resetting a layout's records](#resetting-a-layouts-records)). |
 | `4` | Refused because the current directory is inside a git worktree but the layouts path points outside that worktree. Pass `--allow-cross-worktree-sync` if you mean it. LayoutSync asks git whether the directory is in a linked worktree, so the worktree can live anywhere; when git is not installed or cannot answer, it recognizes only directories under `.claude/worktrees/<name>/`. |
-| `5` | `--sync-once` finished, but one or more documents failed to sync: a layout file could not be read or parsed, writing its document to RavenDB failed, or `--clean` could not delete an orphan (the orphan stays in the database, and the next `--clean` tries again). Returned with or without `--strict` (and under `--dry-run`, for unreadable files), and takes precedence over `2`. |
+| `5` | `--sync-once` finished, but one or more documents failed to sync: a layout file could not be read or parsed, the API [refused a write-policy file](#checking-write-policies), writing its document to RavenDB failed, or `--clean` could not delete an orphan (the orphan stays in the database, and the next `--clean` tries again). `--clean` deletes nothing from a collection that has an unreadable file. Returned with or without `--strict` (and under `--dry-run`, for unreadable files and refused write policies), and takes precedence over `2`. |
+
+### Checking write policies
+
+LayoutSync writes straight to RavenDB, so a write policy the API would refuse used to be stored with no error and then grant nothing. Before it syncs a `<layout>/write-policies/*.json` file, LayoutSync now sends the document it is about to store, layout id and resolved dates included, to the API's check call (`POST /api/write-policy-check`), which runs the API's own validator and stores nothing. This happens in `--dry-run` and in watch mode too (watch mode logs a refusal and keeps running; like every failure there, it does not change the exit code). `--validate-only` does not ask the API.
+
+```bash
+layoutsync --sync-once --preserve-ids --dry-run --api-url https://api.example.com
+```
+
+`--api-url` (or `SyncOptions:ApiUrl`) is the address of the API that serves the target database: scheme, host and port only, anything else exits `1`. The setting is used only while the run syncs the database in the settings: when `--raven-url` or `--database` names another one, pass `--api-url` as well. With no address, LayoutSync asks `http://localhost:7071` when the target is the default local database (`coreConvention` on `localhost:8080`), and nobody otherwise. It does not guess for any other database, because another API may be a different version with different rules.
+
+| The API says | What happens |
+|---|---|
+| Valid | The file is synced. The summary adds `Write policies: <n> checked by <address> and accepted`. |
+| Refused | The file is not synced (a stored document keeps its content), an error names the file and gives the API's messages, and a `--sync-once` run exits `5`. This applies to a file whose document is already stored unchanged, too. While any file is refused, `--clean` deletes no stored write policy. |
+| No verdict | The file is not held back, and a warning says `<n> write-policy file(s) were NOT checked`, why, and which. The exit code does not change, unless `--strict` is set: then it is `2`. |
+
+"No verdict" is anything that is not the check's own answer: no known address, an API that cannot be reached or does not have the call yet, a sign-in page, a server error. A busy or restarting API (`429`, `502`, `503`, `504`, a dropped connection) is asked up to three times, waiting as long as its `Retry-After` says (at most 70 seconds). An API that stays busy (`429`, `502`, `503`) is then asked once about each remaining file of that run, without waiting. Once an API turns out to be unavailable, the rest of that run is reported as not checked without asking again.
 
 ### Updating without creating
 
