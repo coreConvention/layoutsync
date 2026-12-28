@@ -479,6 +479,26 @@ public sealed class WritePolicyCheckTests : IDisposable
         Assert.Equal(2, StoredPolicies().Count());
     }
 
+    [Fact]
+    public async Task GatewayTimeoutAfterABusySpell_EndsTheChecks_WithoutWaitingAgain()
+    {
+        List<string> asked = [];
+        _api.Answer = body =>
+        {
+            if (!asked.Contains(body))
+                asked.Add(body);
+            return FakeApi.Json(asked.Count == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.GatewayTimeout, "");
+        };
+        WritePolicy("one");
+        WritePolicy("two");
+        WritePolicy("three");
+
+        await CreateSync().SyncAllAsync(_layoutsPath);
+
+        Assert.Equal(4, _api.Requests.Count);
+        Assert.Equal(2, _waits.Count);
+    }
+
     /// <summary>A gateway takes up to minutes to give up, so asking it about every file would stall the run.</summary>
     [Fact]
     public async Task ApiBehindAGatewayThatTimesOut_IsGivenUpOn_ForTheRestOfTheRun()

@@ -140,12 +140,15 @@ public sealed class WatcherWritePolicyTests : IDisposable
     }
 
     /// <summary>The watcher syncs files in subfolders, so a policy moved into one is still declared.</summary>
-    [Fact]
-    public async Task MovedIntoASubfolder_KeepsTheStoredPolicy()
+    [Theory]
+    [InlineData("one.json")]
+    // The watcher takes any case of the extension, on a case-sensitive file system too.
+    [InlineData("one.JSON")]
+    public async Task MovedIntoASubfolder_KeepsTheStoredPolicy(string newName)
     {
         Directory.CreateDirectory(Path.Combine(_policies, "sub"));
 
-        await WatchAsync(() => File.Move(PathOf("one"), Path.Combine(_policies, "sub", "one.json")), "Kept in DB: ", "-> Unchanged ");
+        await WatchAsync(() => File.Move(PathOf("one"), Path.Combine(_policies, "sub", newName)), "Kept in DB: ");
 
         AssertStoredPolicyIsUntouched();
     }

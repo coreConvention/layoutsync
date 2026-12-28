@@ -215,14 +215,14 @@ public sealed class WritePolicyChecker(
                 }
             }
 
-            if (busy && (_busy || attempt == MaxAttempts))
+            // One spell of waiting per run: once the API was busy, no later file is tried twice.
+            if (_busy || attempt == MaxAttempts)
             {
+                if (!busy)
+                    return Unavailable(problem);
                 _busy = true;
                 return NotChecked(problem);
             }
-
-            if (attempt == MaxAttempts)
-                return Unavailable(problem);
 
             await _wait(retryAfter, ct);
         }

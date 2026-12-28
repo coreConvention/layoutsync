@@ -423,7 +423,13 @@ public class FileWatcherService(
             return null;
 
         string? unreadable = null;
-        foreach (string other in Directory.EnumerateFiles(folder, "*.json", SearchOption.AllDirectories))
+        EnumerationOptions anyCaseAndDepth = new()
+        {
+            RecurseSubdirectories = true,
+            MatchCasing = MatchCasing.CaseInsensitive,
+            AttributesToSkip = FileAttributes.None,
+        };
+        foreach (string other in Directory.EnumerateFiles(folder, "*.json", anyCaseAndDepth))
         {
             SyncDocument? doc = await _fileService.ReadDocumentAsync(other, _layoutsPath);
             if (doc is null)
