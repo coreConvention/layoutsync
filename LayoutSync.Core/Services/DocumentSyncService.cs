@@ -108,6 +108,7 @@ public class DocumentSyncService(
         List<SyncDocument> docs = [];
         int fileCount = 0;
         int unreadFileCount = 0;
+        HashSet<string> unreadCollections = [];
         foreach (string filePath in _fileService.DiscoverFiles(
             layoutsPath, layout, _cliArgs.ExcludeCollections, _cliArgs.ExcludeLayouts))
         {
@@ -119,6 +120,8 @@ public class DocumentSyncService(
             if (doc == null)
             {
                 unreadFileCount++;
+                unreadCollections.Add(LocalFileService
+                    .DetermineDocumentType(Path.GetRelativePath(layoutsPath, filePath)).GetCollection());
                 batch.Results.Add(ReadFailure(filePath));
                 continue;
             }
@@ -172,6 +175,18 @@ public class DocumentSyncService(
         }
 
         DocumentCollisionCount = claims.CollisionCount;
+
+        // An unreadable file cannot say which document it declares, so that document looks like an
+        // orphan. Nothing is deleted from its collection until the file is fixed (issue #80).
+        foreach (string collection in unreadCollections)
+        {
+            if (syncedIdentifiers.Remove(collection) && cleanOrphans)
+            {
+                _logger.LogWarning(
+                    "--clean skipped {Collection}: a file in it could not be read, and the document it declares could be deleted by mistake. Fix the file and run again.",
+                    collection);
+            }
+        }
 
         // A refused file is not written, so its stored document may still carry an identifier the
         // file no longer has (or has in another case) and look like an orphan. Deleting it would
